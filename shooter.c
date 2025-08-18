@@ -1,9 +1,12 @@
 #include "raylib.h"
 #include "raymath.h"
 
+#include <assert.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 
 const size_t WIDTH = 800;
@@ -33,6 +36,7 @@ int randint(int a, int b) {
 }
 
 #define MAX_GRID_SIZE 20
+#define MAX_BALLS_PER_ROW 20
 
 typedef struct grid {
 	Row rows[MAX_GRID_SIZE];
@@ -41,11 +45,10 @@ typedef struct grid {
 	int n_rows;
 
 } Grid;
-Row grid[MAX_GRID_SIZE];
 
 int N_COLS = 5;
 const int GRID_SIZE = 55;
-const int BALL_GAP = 1;
+const int BALL_GAP = 2;
 const int BALL_RADIUS = GRID_SIZE/2 - BALL_GAP;
 const int BALLS_PER_ROW = 13;
 
@@ -93,10 +96,10 @@ void render_grid(Grid *grid){
 }
 
 
-Vector2 grid_cell_center(Grid *grid, int x, int y) {
+Vector2 grid_cell_center(Grid *grid, GridCoord coord) {
 	return (Vector2) {
-		.x = x * GRID_SIZE + grid_xoff_at_y(grid, y) + grid->offset.x + GRID_SIZE/2,
-		.y = y * GRID_SIZE + grid->offset.y + GRID_SIZE/2,
+		.x = coord.x * GRID_SIZE + grid_xoff_at_y(grid, coord.y) + grid->offset.x + GRID_SIZE/2,
+		.y = coord.y * GRID_SIZE + grid->offset.y + GRID_SIZE/2,
 	};
 }
 
@@ -110,15 +113,42 @@ GridCoord grid_position_to_coord(Grid *grid, Vector2 pos) {
 }
 
 
-int grid_get_neighboors(Grid *grid, GridCoord coords, GridCoord *neighs) {
+int grid_get_neighboors(Grid *grid, GridCoord coords, GridCoord neighs[6]) {
 	int n = 0;
 	int sd = grid_side_at_y(grid, coords.y);
 
+	int nei_offset = sd == RIGHT ? 0: -1;
 
+#define ADD_NEIGHBOR(x, y) if((x) >= 0 && (x) < BALLS_PER_ROW && (y) >= 0 && (y) < grid->n_rows) neighs[n++] = (GridCoord){(x), (y)}
 
-	return 0;
+	ADD_NEIGHBOR(coords.x-1, coords.y); // left
+	ADD_NEIGHBOR(coords.x+1, coords.y); // right
+
+	ADD_NEIGHBOR(coords.x+0 + nei_offset, coords.y-1); // Up left
+	ADD_NEIGHBOR(coords.x+1 + nei_offset, coords.y-1); // Up right
+
+	ADD_NEIGHBOR(coords.x+0 + nei_offset, coords.y+1); // Down left
+	ADD_NEIGHBOR(coords.x+1 + nei_offset, coords.y+1); // Down right
+	
+#undef ADD_NEIGHBOR
+
+	return n;
 }
 
+
+void highlight_cell(Grid *grid, GridCoord coord, Color color) {
+
+	Vector2 center = grid_cell_center(grid, coord);
+
+	Rectangle cell = {
+		.x = center.x - GRID_SIZE/2,
+		.y = center.y - GRID_SIZE/2,
+		.width = GRID_SIZE,
+		.height = GRID_SIZE,
+	};
+
+	DrawRectangleLinesEx(cell, 4, color);
+}
 
 enum {
 	AIMING,
@@ -126,26 +156,106 @@ enum {
 	BREAKING,
 } game_state;
 
+
+Ball ball_store[MAX_GRID_SIZE][MAX_BALLS_PER_ROW];
+Row get_next_row() {
+	static int next = 0;
+
+	Row ret;
+	ret.balls = ball_store[next];
+
+	next++;
+	if(next >= MAX_GRID_SIZE) next = 0;
+
+	// empty row
+	for(int i=0; i < BALLS_PER_ROW; i++) ret.balls[i] = BALL_EMPTY;
+
+	return ret;
+}
+
+bool dfs_visited[MAX_GRID_SIZE][MAX_BALLS_PER_ROW];
+void _grid_dfs(Grid *grid, GridCoord coord, bool same_colors) {
+	dfs_visited[coord.y][coord.x] = 1;
+
+	Ball me = grid->rows[coord.y].balls[coord.x];
+	GridCoord neighs[6];
+	int n_neighs = grid_get_neighboors(grid, coord, neighs);
+
+
+	for(int i=0; i < n_neighs; i++) {
+		GridCoord nei = neighs[i];
+		Ball nei_ball = grid->rows[nei.y].balls[nei.x];
+
+		if(!dfs_visited[nei.y][nei.x] && (same_colors ? nei_ball == me : nei_ball != BALL_EMPTY))
+			_grid_dfs(grid, nei, same_colors);
+
+	}
+}
+
+int break_dfs(Grid *grid, GridCoord coord, GridCoord *out) {
+	memset(dfs_visited, 0, sizeof(dfs_visited));
+
+	_grid_dfs(grid, coord, true);
+
+	int n = 0;
+
+	for(int y=0; y < grid->n_rows; y++) {
+		for(int x=0; x < BALLS_PER_ROW; x++) {
+			if(dfs_visited[y][x]) out[n++] = (GridCoord){ x, y};
+		}
+	}
+
+	return n;
+}
+
+int fall_dfs(Grid *grid, GridCoord *out) {
+	memset(dfs_visited, 0, sizeof(dfs_visited));
+	for(int x=0; x < BALLS_PER_ROW; x++) {
+		GridCoord p = {x, 0};
+		if(!dfs_visited[0][x] && grid->rows[0].balls[x] != BALL_EMPTY) _grid_dfs(grid, p, false);
+	}
+
+	int n = 0;
+
+	for(int y=0; y < grid->n_rows; y++) {
+		for(int x=0; x < BALLS_PER_ROW; x++) {
+			if(!dfs_visited[y][x]) out[n++] = (GridCoord){ x, y};
+		}
+	}
+
+	return n;
+} 
+		
+
+Vector2 shooter_pos;
+Vector2 shooter_dir;
+Ball shooter_color;
+
+void create_new_shooter() {
+	shooter_pos = (Vector2){.x = WIDTH / 2, .y = HEIGHT - GRID_SIZE};
+	shooter_color = randint(1, 5);
+
+	game_state = AIMING;
+}
+
+
+
 int main(void) {
 	Grid grid = {
 		.n_rows = 5,
 		.offset = {.x = 30, .y = 0},
 	};
 
-	Ball * ball_store = malloc(BALLS_PER_ROW*MAX_GRID_SIZE*sizeof(Ball));
 	for(int i=0; i < grid.n_rows; i++) {
-		grid.rows[i].balls = ball_store + i * BALLS_PER_ROW;
+		grid.rows[i] = get_next_row();
 
 		for(int bi=0; bi < BALLS_PER_ROW; bi++) 
 			grid.rows[i].balls[bi] = randint(0, 5);
-
 	}
 
 	game_state = AIMING;
 
-	Vector2 shooter_pos = {.x = WIDTH / 2, .y = HEIGHT - GRID_SIZE};
-	Vector2 shooter_dir;
-	Ball shooter_color = BALL_MAGENTA;
+	create_new_shooter();
 
 	InitWindow(WIDTH, HEIGHT, "Hello");
 	SetTargetFPS(60);
@@ -202,34 +312,95 @@ int main(void) {
 
 
 		DrawCircleV(
-				shooter_pos, 
-				BALL_RADIUS, 
-				BALL_COLORS[shooter_color]
+			shooter_pos, 
+			BALL_RADIUS, 
+			BALL_COLORS[shooter_color]
 		);
 
 		// lets render the cell of the mouse 
-		GridCoord mouse_grid_pos = grid_position_to_coord(&grid, GetMousePosition());
-		Vector2 mouse_cell_center = 
-			grid_cell_center(
-				&grid, 
-				mouse_grid_pos.x, 
-				mouse_grid_pos.y
-			);
+		//
+		Vector2 highlight_pos = game_state == AIMING ? GetMousePosition() : shooter_pos;
 
-		Rectangle cell = {
-			.x = mouse_cell_center.x - GRID_SIZE/2,
-			.y = mouse_cell_center.y - GRID_SIZE/2,
-			.width = GRID_SIZE,
-			.height = GRID_SIZE,
-		};
-		DrawRectangleLinesEx(cell, 4, ORANGE);
+		if(game_state == TRAVELLING) {
+			GridCoord shooter_cell_pos = grid_position_to_coord(&grid, shooter_pos);
+			GridCoord neighs[6];
+
+			int n_neighs = grid_get_neighboors(&grid, shooter_cell_pos, neighs);
+
+			bool collided = false;
+
+			for(int i=0; i < n_neighs; i++) {
+				GridCoord nei = neighs[i];
+				Ball nei_cell_ball = grid.rows[nei.y].balls[nei.x];
+
+				// we can't collide with empty space
+				if(nei_cell_ball == BALL_EMPTY) continue;
+
+				Vector2 ball_center = grid_cell_center(&grid, nei);
+				float dist = Vector2Distance(ball_center, shooter_pos);
+
+				// if there is not a collision, ignore
+				if(dist > 2 * BALL_RADIUS ) continue;
+
+
+				// let's now check if we should break cells
+				collided = true;
+
+				break;
+				// else
+				// 	highlight_cell(&grid, nei, WHITE);
+
+			}
+
+			if(!collided && shooter_pos.y <= BALL_RADIUS) {
+				collided = true;
+			}
+
+			if(collided) {
+				shooter_pos = grid_cell_center(&grid, shooter_cell_pos);
+
+				if(shooter_cell_pos.y >= grid.n_rows) {
+					grid.rows[grid.n_rows++] = get_next_row();
+				}
+
+				if(shooter_cell_pos.x < 0) shooter_cell_pos.x = 0;
+
+				grid.rows[shooter_cell_pos.y].balls[shooter_cell_pos.x] = shooter_color;
+
+				GridCoord result[BALLS_PER_ROW*MAX_GRID_SIZE];
+
+				int n = break_dfs(&grid, shooter_cell_pos, result);
+
+				// destroy broken balls
+				if(n >= 3) {
+					for(int i = 0; i < n; i++) {
+						GridCoord nei = result[i];
+						grid.rows[nei.y].balls[nei.x] = BALL_EMPTY;
+					}
+
+
+				}
+
+				// check for fallen balls
+				n = fall_dfs(&grid, result);
+
+				// clear empty balls
+				for(int i = 0; i < n; i++) {
+					GridCoord nei = result[i];
+					grid.rows[nei.y].balls[nei.x] = BALL_EMPTY;
+				}
+
+				create_new_shooter();
+			}
+ 
+
+		}
+
 
 		EndDrawing();
 	}
 
 	CloseWindow();
-
-	free(ball_store);
 
 	return 0;
 }
